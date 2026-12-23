@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import base64
+import threading
 import uuid
 from collections.abc import Mapping
 from datetime import timedelta
@@ -995,6 +996,48 @@ class TestSnowflakeSqlApiHook:
         hook = SnowflakeSqlApiHook(snowflake_conn_id="test_conn")
         response = await hook.get_sql_api_query_status_async("uuid")
         assert response == expected_response
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("airflow_v_3_0_plus", "airflow_v_3_2_2_plus", "expected_on_event_loop"),
+        [
+            pytest.param(False, False, False, id="airflow-2"),
+            pytest.param(True, False, True, id="airflow-3-before-3.2.2"),
+            pytest.param(True, True, False, id="airflow-3.2.2-plus"),
+        ],
+    )
+    @mock.patch(f"{HOOK_PATH}._make_api_call_with_retries_async", autospec=True)
+    @mock.patch(f"{HOOK_PATH}.get_request_url_header_params", autospec=True)
+    async def test_get_sql_api_query_status_async_builds_headers_off_the_event_loop(
+        self,
+        mock_get_request_url_header_params,
+        mock_make_api_call,
+        airflow_v_3_0_plus,
+        airflow_v_3_2_2_plus,
+        expected_on_event_loop,
+    ):
+        """Building the headers can request a token, which must not block the triggerer's event loop."""
+        header_threads = []
+
+        def get_request_url_header_params(hook, query_id):
+            header_threads.append(threading.get_ident())
+            return HEADERS, {"requestId": "id"}, "/test/airflow/"
+
+        mock_get_request_url_header_params.side_effect = get_request_url_header_params
+        mock_make_api_call.return_value = (202, {})
+        hook = SnowflakeSqlApiHook(snowflake_conn_id="test_conn")
+
+        with (
+            mock.patch(f"{MODULE_PATH}.AIRFLOW_V_3_0_PLUS", airflow_v_3_0_plus),
+            mock.patch(f"{MODULE_PATH}.AIRFLOW_V_3_2_2_PLUS", airflow_v_3_2_2_plus),
+        ):
+            await hook.get_sql_api_query_status_async("uuid")
+
+        on_event_loop = [ident == threading.get_ident() for ident in header_threads]
+        assert on_event_loop == [expected_on_event_loop]
+        mock_make_api_call.assert_awaited_once_with(
+            hook, "GET", "/test/airflow/", HEADERS, {"requestId": "id"}
+        )
 
     @pytest.mark.parametrize("hook_params", [(HOOK_PARAMS), ({})])
     def test_hook_parameter_propagation(self, hook_params):

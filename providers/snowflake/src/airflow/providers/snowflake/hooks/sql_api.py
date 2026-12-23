@@ -41,6 +41,7 @@ from airflow.exceptions import AirflowProviderDeprecationWarning
 from airflow.providers.common.sql.hooks.lineage import send_sql_hook_lineage
 from airflow.providers.snowflake.hooks.snowflake import SnowflakeHook
 from airflow.providers.snowflake.utils._rest_auth import SnowflakeRestTokenProvider
+from airflow.providers.snowflake.version_compat import AIRFLOW_V_3_0_PLUS, AIRFLOW_V_3_2_2_PLUS
 
 
 class SnowflakeSqlApiHook(SnowflakeHook):
@@ -438,7 +439,12 @@ class SnowflakeSqlApiHook(SnowflakeHook):
         :param query_id: statement handle id for the individual statements.
         """
         self.log.info("Retrieving status for query id %s", query_id)
-        header, params, url = self.get_request_url_header_params(query_id)
+        if AIRFLOW_V_3_0_PLUS and not AIRFLOW_V_3_2_2_PLUS:
+            # Before Airflow 3.2.2, connection lookups from a thread break the triggerer's supervisor channel.
+            header, params, url = self.get_request_url_header_params(query_id)
+        else:
+            # Refreshing an OAuth, Azure or workload identity token makes blocking requests.
+            header, params, url = await asyncio.to_thread(self.get_request_url_header_params, query_id)
         status_code, resp = await self._make_api_call_with_retries_async("GET", url, header, params)
         return self._process_response(status_code, resp)
 
