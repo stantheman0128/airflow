@@ -278,7 +278,7 @@ class TestSnowflakeSqlApiHook:
             (SQL_MULTIPLE_STMTS, 4, {"statementHandles": ["uuid", "uuid1"]}, ["uuid", "uuid1"]),
         ],
     )
-    @mock.patch(f"{HOOK_PATH}._get_conn_params")
+    @mock.patch(f"{HOOK_PATH}._get_static_conn_params", new_callable=mock.PropertyMock)
     @mock.patch(f"{HOOK_PATH}.get_headers")
     def test_execute_query(
         self,
@@ -308,7 +308,7 @@ class TestSnowflakeSqlApiHook:
         [(SINGLE_STMT, 1, {"statementHandle": "uuid"}, ["uuid"])],
     )
     @mock.patch(f"{MODULE_PATH}.send_sql_hook_lineage")
-    @mock.patch(f"{HOOK_PATH}._get_conn_params")
+    @mock.patch(f"{HOOK_PATH}._get_static_conn_params", new_callable=mock.PropertyMock)
     @mock.patch(f"{HOOK_PATH}.get_headers")
     def test_execute_query_hook_lineage(
         self,
@@ -338,7 +338,7 @@ class TestSnowflakeSqlApiHook:
         assert call_kw["sql"] == sql
         assert call_kw["job_id"] == expected_query_ids[0]
 
-    @mock.patch(f"{HOOK_PATH}._get_conn_params")
+    @mock.patch(f"{HOOK_PATH}._get_static_conn_params", new_callable=mock.PropertyMock)
     @mock.patch(f"{HOOK_PATH}.get_headers")
     def test_execute_query_multiple_times_give_fresh_query_ids_each_time(
         self, mock_get_header, mock_conn_param, mock_requests
@@ -380,7 +380,7 @@ class TestSnowflakeSqlApiHook:
         [(SINGLE_STMT, 1, {"statementHandle": "uuid"}, ["uuid"])],
     )
     @mock.patch(f"{HOOK_PATH}._make_api_call_with_retries")
-    @mock.patch(f"{HOOK_PATH}._get_conn_params")
+    @mock.patch(f"{HOOK_PATH}._get_static_conn_params", new_callable=mock.PropertyMock)
     @mock.patch(f"{HOOK_PATH}.get_headers")
     def test_execute_query_exception_without_statement_handle(
         self,
@@ -411,7 +411,7 @@ class TestSnowflakeSqlApiHook:
             (SQL_MULTIPLE_STMTS, 4, {"1": {"type": "FIXED", "value": "123"}}),
         ],
     )
-    @mock.patch(f"{HOOK_PATH}._get_conn_params")
+    @mock.patch(f"{HOOK_PATH}._get_static_conn_params", new_callable=mock.PropertyMock)
     @mock.patch(f"{HOOK_PATH}.get_headers")
     def test_execute_query_bindings_warning(
         self,
@@ -436,7 +436,7 @@ class TestSnowflakeSqlApiHook:
                 "Bindings are not supported for multi-statement queries. Bindings will be ignored."
             )
 
-    @mock.patch(f"{HOOK_PATH}._get_conn_params")
+    @mock.patch(f"{HOOK_PATH}._get_static_conn_params", new_callable=mock.PropertyMock)
     @mock.patch(f"{HOOK_PATH}.get_headers")
     def test_execute_query_with_timeout(
         self,
@@ -505,16 +505,29 @@ class TestSnowflakeSqlApiHook:
         with pytest.raises(requests.exceptions.HTTPError):
             hook.check_query_output(query_ids)
 
-    @mock.patch(f"{HOOK_PATH}._get_conn_params")
+    @mock.patch(f"{HOOK_PATH}._get_static_conn_params", new_callable=mock.PropertyMock)
     @mock.patch(f"{HOOK_PATH}.get_headers")
     def test_get_request_url_header_params(self, mock_get_header, mock_conn_param):
-        """Test get_request_url_header_params by mocking _get_conn_params and get_headers"""
+        """Test get_request_url_header_params by mocking _get_static_conn_params and get_headers"""
         mock_conn_param.return_value = CONN_PARAMS
         mock_get_header.return_value = HEADERS
         hook = SnowflakeSqlApiHook("mock_conn_id")
         header, params, url = hook.get_request_url_header_params("uuid")
         assert header == HEADERS
         assert url == "https://airflow.af_region.snowflakecomputing.com/api/v2/statements/uuid"
+
+    @mock.patch(f"{HOOK_PATH}.get_azure_oauth_token", autospec=True, return_value="newT0k3n")
+    def test_get_request_url_header_params_requests_azure_token_once(self, mock_azure_oauth_token):
+        """The hook does not cache Azure tokens, so building the URL must not request a second one."""
+        extra = {**BASE_CONNECTION_KWARGS["extra"], "authenticator": "oauth", "azure_conn_id": "azure_conn"}
+        connection = Connection(**{**BASE_CONNECTION_KWARGS, "extra": extra})
+        with mock.patch.dict("os.environ", AIRFLOW_CONN_TEST_CONN=connection.get_uri()):
+            hook = SnowflakeSqlApiHook(snowflake_conn_id="test_conn")
+            headers, _, url = hook.get_request_url_header_params("uuid")
+
+        assert headers == HEADERS_OAUTH
+        assert url == "https://airflow.af_region.snowflakecomputing.com/api/v2/statements/uuid"
+        mock_azure_oauth_token.assert_called_once_with(hook, "azure_conn")
 
     @pytest.mark.parametrize(
         ("query_id", "url_suffix", "expected_path"),
@@ -530,7 +543,7 @@ class TestSnowflakeSqlApiHook:
             ("%2e%2e", None, "/api/v2/statements/%252e%252e"),
         ],
     )
-    @mock.patch(f"{HOOK_PATH}._get_conn_params", autospec=True)
+    @mock.patch(f"{HOOK_PATH}._get_static_conn_params", new_callable=mock.PropertyMock)
     @mock.patch(f"{HOOK_PATH}.get_headers", autospec=True)
     def test_get_request_url_header_params_encodes_query_id(
         self, mock_get_header, mock_conn_param, query_id, url_suffix, expected_path
@@ -1132,7 +1145,7 @@ class TestSnowflakeSqlApiHook:
         ],
     )
     @mock.patch("uuid.uuid4")
-    @mock.patch(f"{HOOK_PATH}._get_conn_params")
+    @mock.patch(f"{HOOK_PATH}._get_static_conn_params", new_callable=mock.PropertyMock)
     @mock.patch(f"{HOOK_PATH}.get_headers")
     def test_proper_parametrization_of_execute_query_api_request(
         self,

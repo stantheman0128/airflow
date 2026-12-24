@@ -426,7 +426,7 @@ class SnowflakeHook(DbApiHook):
     @property
     def account_identifier(self) -> str:
         """Get snowflake account identifier."""
-        conn_config = self._get_conn_params()
+        conn_config = self._get_static_conn_params
         account = _validate_account_component(conn_config["account"], "account")
         account_identifier = f"https://{account}"
 

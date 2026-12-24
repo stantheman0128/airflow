@@ -2390,7 +2390,10 @@ class TestAccountIdentifierValidation:
     @staticmethod
     def _identifier(account: str, region: str = "") -> str:
         with mock.patch.object(
-            SnowflakeHook, "_get_conn_params", return_value={"account": account, "region": region}
+            SnowflakeHook,
+            "_get_static_conn_params",
+            new_callable=mock.PropertyMock,
+            return_value={"account": account, "region": region},
         ):
             return SnowflakeHook(snowflake_conn_id="test_conn").account_identifier
 
