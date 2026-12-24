@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import copy
 import functools
 import json
@@ -540,6 +541,31 @@ class BeamAsyncHook(BeamHook):
         shutil.rmtree(tmp_dir)
 
     @staticmethod
+    async def _prepare_virtualenv(**kwargs) -> str:
+        """
+        Prepare the virtual environment in a thread, as installing the requirements can take minutes.
+
+        Cancelling does not stop the thread. A cancelled call therefore ends only after the thread, so
+        that the caller does not remove the directory while packages are still being installed into it.
+        """
+        # Not a task, because all tasks are cancelled when the event loop shuts down.
+        install = asyncio.get_running_loop().run_in_executor(
+            None, functools.partial(contextvars.copy_context().run, prepare_virtualenv, **kwargs)
+        )
+        cancelled: asyncio.CancelledError | None = None
+        while not install.done():
+            try:
+                await asyncio.wait([install])
+            except asyncio.CancelledError as e:
+                # Airflow before 3.4.1 repeats this about every second until the trigger has ended.
+                cancelled = e
+        if cancelled:
+            # Without this, asyncio logs that the exception of a failed install was never retrieved.
+            install.exception()
+            raise cancelled
+        return install.result()
+
+    @staticmethod
     async def _beam_version(py_interpreter: str) -> str:
         start_error: OSError | None = None
         returncode: int | None
@@ -625,7 +651,7 @@ class BeamAsyncHook(BeamHook):
                 # directory when the asynchronous context is exited
                 exit_stack.push_async_callback(self._cleanup_tmp_dir, tmp_dir)
 
-                py_interpreter = prepare_virtualenv(
+                py_interpreter = await self._prepare_virtualenv(
                     venv_directory=tmp_dir,
                     python_bin=py_interpreter,
                     system_site_packages=py_system_site_packages,

@@ -16,13 +16,16 @@
 # under the License.
 from __future__ import annotations
 
+import asyncio
 import copy
+import gc
 import io
 import logging
 import os
 import re
 import subprocess
 import sys
+import threading
 from importlib.metadata import version as importlib_version
 from unittest import mock
 from unittest.mock import ANY, AsyncMock, MagicMock, call
@@ -865,6 +868,76 @@ class TestBeamAsyncHook:
             requirements=current_py_requirements,
         )
         mock_create_dir.assert_called_once()
+
+    @pytest.mark.asyncio
+    @mock.patch(BEAM_STRING.format("prepare_virtualenv"), autospec=True)
+    @mock.patch(BEAM_STRING.format("BeamAsyncHook.run_beam_command_async"), autospec=True)
+    async def test_virtualenv_is_prepared_outside_the_event_loop(
+        self, mock_runner, mock_virtualenv, mocked_beam_version_async
+    ):
+        prepare_threads = []
+
+        def prepare(**kwargs):
+            prepare_threads.append(threading.get_ident())
+            return "/dummy_dir/bin/python"
+
+        mock_virtualenv.side_effect = prepare
+
+        await BeamAsyncHook(runner=DEFAULT_RUNNER).start_python_pipeline_async(
+            variables={}, py_file=PY_FILE, py_requirements=["foo-bar"]
+        )
+
+        assert len(prepare_threads) == 1
+        assert prepare_threads[0] != threading.get_ident()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("install_error", [None, RuntimeError("install failed")])
+    @mock.patch(BEAM_STRING.format("prepare_virtualenv"), autospec=True)
+    @mock.patch(BEAM_STRING.format("BeamAsyncHook._create_tmp_dir"), autospec=True)
+    @mock.patch(BEAM_STRING.format("BeamAsyncHook._cleanup_tmp_dir"), autospec=True)
+    async def test_cancelled_install_ends_before_the_tmp_dir_is_removed(
+        self, mock_cleanup_dir, mock_create_dir, mock_virtualenv, install_error
+    ):
+        installing, finish_install = threading.Event(), threading.Event()
+        steps = []
+
+        def prepare(**kwargs):
+            installing.set()
+            finish_install.wait(30)
+            steps.append("install ended")
+            if install_error:
+                raise install_error
+            return "/dummy_dir/bin/python"
+
+        mock_virtualenv.side_effect = prepare
+        mock_cleanup_dir.side_effect = lambda tmp_dir: steps.append("directory removed")
+        loop_errors = []
+        asyncio.get_running_loop().set_exception_handler(lambda loop, context: loop_errors.append(context))
+        other_tasks = asyncio.all_tasks()
+        task = asyncio.create_task(
+            BeamAsyncHook(runner=DEFAULT_RUNNER).start_python_pipeline_async(
+                variables={}, py_file=PY_FILE, py_requirements=["foo-bar"]
+            )
+        )
+        try:
+            assert await asyncio.to_thread(installing.wait, 30)
+            # The triggerer can repeat the cancellation, and a shutdown cancels every task of the hook.
+            for _ in range(2):
+                for hook_task in asyncio.all_tasks() - other_tasks:
+                    hook_task.cancel()
+                # Without the wait for the thread, the task ends here and has already removed the directory.
+                await asyncio.wait([task], timeout=0.1)
+        finally:
+            finish_install.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert steps == ["install ended", "directory removed"]
+        # asyncio reports an exception that nobody retrieved once its future is garbage collected.
+        del task, hook_task
+        await asyncio.sleep(0)
+        gc.collect()
+        assert loop_errors == []
 
     @pytest.mark.asyncio
     @mock.patch(BEAM_STRING.format("run_beam_command"))
