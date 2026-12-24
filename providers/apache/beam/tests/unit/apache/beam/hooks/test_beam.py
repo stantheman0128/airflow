@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import copy
 import gc
 import io
@@ -26,6 +27,7 @@ import re
 import subprocess
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from importlib.metadata import version as importlib_version
 from unittest import mock
 from unittest.mock import ANY, AsyncMock, MagicMock, call
@@ -871,24 +873,26 @@ class TestBeamAsyncHook:
 
     @pytest.mark.asyncio
     @mock.patch(BEAM_STRING.format("prepare_virtualenv"), autospec=True)
-    @mock.patch(BEAM_STRING.format("BeamAsyncHook.run_beam_command_async"), autospec=True)
-    async def test_virtualenv_is_prepared_outside_the_event_loop(
-        self, mock_runner, mock_virtualenv, mocked_beam_version_async
+    async def test_virtualenv_is_prepared_in_a_dedicated_thread_with_the_context_of_the_trigger(
+        self, mock_virtualenv
     ):
-        prepare_threads = []
+        trigger_id = contextvars.ContextVar("trigger_id", default=None)
+        trigger_id.set(42)
+        calls = []
 
         def prepare(**kwargs):
-            prepare_threads.append(threading.get_ident())
-            return "/dummy_dir/bin/python"
+            calls.append((threading.current_thread().name, trigger_id.get()))
+            raise RuntimeError("install failed")
 
         mock_virtualenv.side_effect = prepare
 
-        await BeamAsyncHook(runner=DEFAULT_RUNNER).start_python_pipeline_async(
-            variables={}, py_file=PY_FILE, py_requirements=["foo-bar"]
-        )
+        with pytest.raises(RuntimeError, match="install failed"):
+            await BeamAsyncHook(runner=DEFAULT_RUNNER).start_python_pipeline_async(
+                variables={}, py_file=PY_FILE, py_requirements=["foo-bar"]
+            )
 
-        assert len(prepare_threads) == 1
-        assert prepare_threads[0] != threading.get_ident()
+        assert calls == [(mock.ANY, 42)]
+        assert calls[0][0].startswith("beam-virtualenv")
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("install_error", [None, RuntimeError("install failed")])
@@ -924,13 +928,13 @@ class TestBeamAsyncHook:
             # The triggerer can repeat the cancellation, and a shutdown cancels every task of the hook.
             for _ in range(2):
                 for hook_task in asyncio.all_tasks() - other_tasks:
-                    hook_task.cancel()
+                    hook_task.cancel("reason")
                 # Without the wait for the thread, the task ends here and has already removed the directory.
                 await asyncio.wait([task], timeout=0.1)
         finally:
             finish_install.set()
 
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError, match="reason"):
             await task
         assert steps == ["install ended", "directory removed"]
         # asyncio reports an exception that nobody retrieved once its future is garbage collected.
@@ -938,6 +942,37 @@ class TestBeamAsyncHook:
         await asyncio.sleep(0)
         gc.collect()
         assert loop_errors == []
+
+    @pytest.mark.asyncio
+    @mock.patch(BEAM_STRING.format("prepare_virtualenv"), autospec=True)
+    @mock.patch(BEAM_STRING.format("BeamAsyncHook._create_tmp_dir"), autospec=True)
+    @mock.patch(BEAM_STRING.format("BeamAsyncHook._cleanup_tmp_dir"), autospec=True)
+    async def test_cancelled_install_is_skipped_while_it_is_queued(
+        self, mock_cleanup_dir, mock_create_dir, mock_virtualenv
+    ):
+        finish_other_install = threading.Event()
+        with (
+            ThreadPoolExecutor(max_workers=1) as executor,
+            mock.patch(BEAM_STRING.format("_virtualenv_executor"), executor),
+        ):
+            executor.submit(finish_other_install.wait, 30)
+            task = asyncio.create_task(
+                BeamAsyncHook(runner=DEFAULT_RUNNER).start_python_pipeline_async(
+                    variables={}, py_file=PY_FILE, py_requirements=["foo-bar"]
+                )
+            )
+            try:
+                await asyncio.sleep(0)
+                task.cancel("reason")
+                await asyncio.wait([task], timeout=5)
+                assert task.done()
+                with pytest.raises(asyncio.CancelledError, match="reason"):
+                    await task
+                mock_cleanup_dir.assert_called_once()
+            finally:
+                finish_other_install.set()
+
+        mock_virtualenv.assert_not_called()
 
     @pytest.mark.asyncio
     @mock.patch(BEAM_STRING.format("run_beam_command"))

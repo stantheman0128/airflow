@@ -31,6 +31,7 @@ import subprocess
 import tempfile
 import textwrap
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
 
 from packaging.version import Version
@@ -55,6 +56,11 @@ _FLAG_THAT_SETS_FALSE_VALUE = {
 _FLAG_THAT_SETS_FALSE_VALUE_JAVA = {
     "usePublicIps": "usePublicIps=false",  # Allow False flag value for Java SDK
 }
+
+# Not the default executor of the event loop, which installs could fill for minutes: for every trigger, the
+# triggerer writes a log line through it before it sends an event or runs ``on_kill()``.
+# Only a few run at a time, as each can take 300 MB of memory.
+_virtualenv_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="beam-virtualenv")
 
 
 class BeamRunnerType:
@@ -545,19 +551,25 @@ class BeamAsyncHook(BeamHook):
         """
         Prepare the virtual environment in a thread, as installing the requirements can take minutes.
 
-        Cancelling does not stop the thread. A cancelled call therefore ends only after the thread, so
-        that the caller does not remove the directory while packages are still being installed into it.
+        Cancelling skips an install that has not started, but does not stop a running one. The call then
+        ends only after the thread, so that the caller does not remove the directory while packages are
+        still being installed into it.
         """
-        # Not a task, because all tasks are cancelled when the event loop shuts down.
-        install = asyncio.get_running_loop().run_in_executor(
-            None, functools.partial(contextvars.copy_context().run, prepare_virtualenv, **kwargs)
+        # A thread starts without the context, which holds the trigger that the log lines belong to.
+        job = _virtualenv_executor.submit(
+            functools.partial(contextvars.copy_context().run, prepare_virtualenv, **kwargs)
         )
+        # Not a task, because all tasks are cancelled when the event loop shuts down.
+        install = asyncio.wrap_future(job)
         cancelled: asyncio.CancelledError | None = None
         while not install.done():
             try:
                 await asyncio.wait([install])
             except asyncio.CancelledError as e:
-                # Airflow before 3.4.1 repeats this about every second until the trigger has ended.
+                if job.cancel():
+                    raise
+                # The triggerer repeats this until the trigger has ended: about every second before
+                # Airflow 3.4.1, and less often since.
                 cancelled = e
         if cancelled:
             # Without this, asyncio logs that the exception of a failed install was never retrieved.
