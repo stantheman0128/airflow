@@ -568,19 +568,19 @@ class TestSnowflakeSqlApiHook:
         with pytest.raises(ValueError, match="Invalid Snowflake statement handle"):
             hook.get_request_url_header_params(query_id, "/cancel")
 
-    @mock.patch(f"{HOOK_PATH}.get_private_key")
-    @mock.patch(f"{HOOK_PATH}._get_conn_params")
+    @mock.patch(f"{MODULE_PATH}.serialization.load_der_private_key", autospec=True)
+    @mock.patch(f"{HOOK_PATH}._get_static_conn_params", new_callable=mock.PropertyMock)
     @mock.patch("airflow.providers.snowflake.utils.sql_api_generate_jwt.JWTGenerator.get_token")
     def test_get_headers_should_support_private_key(self, mock_get_token, mock_conn_param, mock_private_key):
-        """Test get_headers method by mocking get_private_key and _get_conn_params method"""
+        """Test get_headers method by mocking the connection params and the private key"""
         mock_get_token.return_value = "newT0k3n"
-        mock_conn_param.return_value = CONN_PARAMS
+        mock_conn_param.return_value = {**CONN_PARAMS, "private_key": b"fake-der"}
         hook = SnowflakeSqlApiHook(snowflake_conn_id="mock_conn_id")
         result = hook.get_headers()
         assert result == HEADERS
 
-    @mock.patch(f"{HOOK_PATH}.get_private_key", autospec=True)
-    @mock.patch(f"{HOOK_PATH}._get_conn_params", autospec=True)
+    @mock.patch(f"{MODULE_PATH}.serialization.load_der_private_key", autospec=True)
+    @mock.patch(f"{HOOK_PATH}._get_static_conn_params", new_callable=mock.PropertyMock)
     @mock.patch(
         "airflow.providers.snowflake.utils.sql_api_generate_jwt.JWTGenerator.get_token", autospec=True
     )
@@ -590,6 +590,7 @@ class TestSnowflakeSqlApiHook:
         mock_get_token.return_value = "newT0k3n"
         mock_conn_param.return_value = {
             **CONN_PARAMS,
+            "private_key": b"fake-der",
             "authenticator": "workload_identity",
             "workload_identity_provider": "AWS",
         }
@@ -598,11 +599,8 @@ class TestSnowflakeSqlApiHook:
         assert result["X-Snowflake-Authorization-Token-Type"] == "KEYPAIR_JWT"
 
     @mock.patch("airflow.providers.snowflake.utils._rest_auth._fetch_gcp_identity_token", autospec=True)
-    @mock.patch(f"{HOOK_PATH}.get_private_key", autospec=True, return_value=None)
-    @mock.patch(f"{HOOK_PATH}._get_conn_params", autospec=True)
-    def test_get_headers_uses_workload_identity_without_private_key(
-        self, mock_conn_param, mock_private_key, mock_fetch_token
-    ):
+    @mock.patch(f"{HOOK_PATH}._get_static_conn_params", new_callable=mock.PropertyMock)
+    def test_get_headers_uses_workload_identity_without_private_key(self, mock_conn_param, mock_fetch_token):
         mock_conn_param.return_value = {
             **CONN_PARAMS,
             "region": "us-east-2.aws",
@@ -651,8 +649,8 @@ class TestSnowflakeSqlApiHook:
         with pytest.raises(ValueError, match="Programmatic Access Token"):
             hook.get_headers()
 
-    @mock.patch(f"{HOOK_PATH}.get_private_key", autospec=True)
-    @mock.patch(f"{HOOK_PATH}._get_conn_params", autospec=True)
+    @mock.patch(f"{MODULE_PATH}.serialization.load_der_private_key", autospec=True)
+    @mock.patch(f"{HOOK_PATH}._get_static_conn_params", new_callable=mock.PropertyMock)
     def test_get_headers_reuses_jwt_within_renewal_window(
         self, mock_conn_param, mock_private_key, time_machine
     ):
@@ -662,7 +660,7 @@ class TestSnowflakeSqlApiHook:
         too (RS256 signing is deterministic and `iat` only has one-second resolution)."""
         key = rsa.generate_private_key(backend=default_backend(), public_exponent=65537, key_size=2048)
         mock_private_key.return_value = key
-        mock_conn_param.return_value = CONN_PARAMS
+        mock_conn_param.return_value = {**CONN_PARAMS, "private_key": b"fake-der"}
         hook = SnowflakeSqlApiHook(snowflake_conn_id="mock_conn_id")
 
         time_machine.move_to("2024-01-01T00:00:00+00:00", tick=False)
@@ -688,8 +686,8 @@ class TestSnowflakeSqlApiHook:
         ],
     )
     @mock.patch("airflow.providers.snowflake.utils._rest_auth.JWTGenerator", autospec=True)
-    @mock.patch(f"{HOOK_PATH}.get_private_key", autospec=True)
-    @mock.patch(f"{HOOK_PATH}._get_conn_params", autospec=True)
+    @mock.patch(f"{MODULE_PATH}.serialization.load_der_private_key", autospec=True)
+    @mock.patch(f"{HOOK_PATH}._get_static_conn_params", new_callable=mock.PropertyMock)
     def test_get_headers_forwards_token_lifetimes_to_jwt_generator(
         self,
         mock_conn_param,
@@ -699,7 +697,7 @@ class TestSnowflakeSqlApiHook:
         token_renewal_delta,
         expected_renewal_delay,
     ):
-        mock_conn_param.return_value = CONN_PARAMS
+        mock_conn_param.return_value = {**CONN_PARAMS, "private_key": b"fake-der"}
         mock_jwt_generator.return_value.get_token.return_value = "newT0k3n"
         hook = SnowflakeSqlApiHook(
             snowflake_conn_id="mock_conn_id",
@@ -718,9 +716,8 @@ class TestSnowflakeSqlApiHook:
             renewal_delay=expected_renewal_delay,
         )
 
-    @mock.patch(f"{HOOK_PATH}.get_private_key", autospec=True, return_value=None)
-    @mock.patch(f"{HOOK_PATH}._get_conn_params", autospec=True)
-    def test_get_headers_raises_value_error_when_no_private_key(self, mock_conn_param, mock_private_key):
+    @mock.patch(f"{HOOK_PATH}._get_static_conn_params", new_callable=mock.PropertyMock)
+    def test_get_headers_raises_value_error_when_no_private_key(self, mock_conn_param):
         """No OAuth token, no PAT, and no private key must raise ValueError, not AttributeError."""
         mock_conn_param.return_value = CONN_PARAMS
         hook = SnowflakeSqlApiHook(snowflake_conn_id="mock_conn_id")
@@ -995,6 +992,7 @@ class TestSnowflakeSqlApiHook:
             (404, {"status": "error", "message": "test"}, {"status": "error", "message": "test"}),
         ],
     )
+    @mock.patch(f"{HOOK_PATH}._get_static_conn_params", new=CONN_PARAMS)
     @mock.patch(f"{HOOK_PATH}.get_request_url_header_params")
     async def test_get_sql_api_query_status_async(
         self, mock_geturl_header_params, status_code, response, expected_response, mock_async_request
@@ -1019,6 +1017,7 @@ class TestSnowflakeSqlApiHook:
             pytest.param(True, True, False, id="airflow-3.2.2-plus"),
         ],
     )
+    @mock.patch(f"{HOOK_PATH}._get_static_conn_params", new=CONN_PARAMS)
     @mock.patch(f"{HOOK_PATH}._make_api_call_with_retries_async", autospec=True)
     @mock.patch(f"{HOOK_PATH}.get_request_url_header_params", autospec=True)
     async def test_get_sql_api_query_status_async_builds_headers_off_the_event_loop(
@@ -1051,6 +1050,51 @@ class TestSnowflakeSqlApiHook:
         mock_make_api_call.assert_awaited_once_with(
             hook, "GET", "/test/airflow/", HEADERS, {"requestId": "id"}
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("extra", "has_private_key"),
+        [
+            pytest.param({"authenticator": "oauth", "refresh_token": "fake"}, False, id="oauth"),
+            pytest.param({}, True, id="key_pair"),
+            pytest.param(
+                {"authenticator": "workload_identity", "workload_identity_provider": "OIDC", "token": "fake"},
+                False,
+                id="workload_identity",
+            ),
+        ],
+    )
+    @mock.patch(f"{MODULE_PATH}.AIRFLOW_V_3_0_PLUS", True)
+    @mock.patch(f"{MODULE_PATH}.AIRFLOW_V_3_2_2_PLUS", True)
+    @mock.patch(f"{HOOK_PATH}._make_api_call_with_retries_async", autospec=True, return_value=(202, {}))
+    @mock.patch("requests.post", autospec=True)
+    @mock.patch(f"{HOOK_PATH}.get_connection", spec=SnowflakeSqlApiHook.get_connection)
+    async def test_get_sql_api_query_status_async_looks_up_the_connection_on_the_event_loop(
+        self,
+        mock_get_connection,
+        mock_requests_post,
+        mock_make_api_call,
+        base64_encoded_encrypted_private_key,
+        extra,
+        has_private_key,
+    ):
+        """A lookup from the thread that builds the headers can hang a triggerer that is shutting down."""
+        extra = {**BASE_CONNECTION_KWARGS["extra"], **extra}
+        if has_private_key:
+            extra["private_key_content"] = base64_encoded_encrypted_private_key
+        lookup_threads = set()
+
+        def get_connection(conn_id):
+            lookup_threads.add(threading.get_ident())
+            return Connection(**{**BASE_CONNECTION_KWARGS, "password": _PASSWORD, "extra": extra})
+
+        mock_get_connection.side_effect = get_connection
+        mock_requests_post.return_value.json.return_value = {"access_token": "fake", "expires_in": 600}
+
+        await SnowflakeSqlApiHook(snowflake_conn_id="test_conn").get_sql_api_query_status_async("uuid")
+
+        assert lookup_threads == {threading.get_ident()}
+        mock_make_api_call.assert_awaited_once()
 
     @pytest.mark.parametrize("hook_params", [(HOOK_PARAMS), ({})])
     def test_hook_parameter_propagation(self, hook_params):

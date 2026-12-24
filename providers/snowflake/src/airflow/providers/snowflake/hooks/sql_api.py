@@ -27,6 +27,7 @@ from urllib.parse import quote
 import aiohttp
 import requests
 from aiohttp import ClientConnectionError, ClientResponseError
+from cryptography.hazmat.primitives import serialization
 from requests.exceptions import ConnectionError, HTTPError, Timeout
 from tenacity import (
     AsyncRetrying,
@@ -258,7 +259,10 @@ class SnowflakeSqlApiHook(SnowflakeHook):
     def _load_private_key(self) -> Any:
         """Load ``self.private_key`` on first use, preserving its existing public attribute semantics."""
         if not self.private_key:
-            self.private_key = self.get_private_key()
+            # Not get_private_key(), which would look up the connection again from the thread that polls.
+            conn_params: dict[str, Any] = self._get_static_conn_params
+            der_key = conn_params.get("private_key")
+            self.private_key = serialization.load_der_private_key(der_key, password=None) if der_key else None
         return self.private_key
 
     def get_oauth_token(
@@ -440,9 +444,12 @@ class SnowflakeSqlApiHook(SnowflakeHook):
         """
         self.log.info("Retrieving status for query id %s", query_id)
         if AIRFLOW_V_3_0_PLUS and not AIRFLOW_V_3_2_2_PLUS:
-            # Before Airflow 3.2.2, connection lookups from a thread break the triggerer's supervisor channel.
+            # With azure_conn_id, every poll looks up that connection. Before Airflow 3.2.2, a lookup from a
+            # thread breaks the triggerer's supervisor channel.
             header, params, url = self.get_request_url_header_params(query_id)
         else:
+            # Cache the connection here, as a lookup from the thread can hang a triggerer that is shutting down.
+            _ = self._get_static_conn_params
             # Refreshing an OAuth, Azure or workload identity token makes blocking requests.
             header, params, url = await asyncio.to_thread(self.get_request_url_header_params, query_id)
         status_code, resp = await self._make_api_call_with_retries_async("GET", url, header, params)
