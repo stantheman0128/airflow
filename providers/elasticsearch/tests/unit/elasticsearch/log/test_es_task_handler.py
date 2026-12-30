@@ -984,6 +984,62 @@ class TestElasticsearchRemoteLogIO:
     def test_upload_returns_early_when_ti_is_none(self, tmp_json_file):
         self.elasticsearch_io.upload(tmp_json_file, ti=None)
 
+    @patch.object(ElasticsearchRemoteLogIO, "_write_to_es", autospec=True, return_value=True)
+    def test_upload_delete_local_copy_preserves_sibling_attempt_logs(self, mock_write, ti, tmp_path):
+        """Uploading attempt=1.log with delete_local_copy=True must not delete sibling attempt=2.log."""
+        attempt_dir = tmp_path / "dag" / "run" / "task"
+        attempt_dir.mkdir(parents=True)
+        attempt1 = attempt_dir / "attempt=1.log"
+        attempt2 = attempt_dir / "attempt=2.log"
+        attempt1.write_text("try 1")
+        attempt2.write_text("try 2")
+
+        self.elasticsearch_io.upload(attempt1, ti)
+
+        assert not attempt1.exists()
+        assert attempt2.read_text() == "try 2"
+
+    @patch.object(ElasticsearchRemoteLogIO, "_write_to_es", autospec=True, return_value=True)
+    def test_upload_delete_local_copy_removes_empty_parent_and_keeps_base_folder(
+        self, mock_write, ti, tmp_path
+    ):
+        """Empty nested attempt dirs are removed, while base_log_folder itself is never removed."""
+        root_log = tmp_path / "attempt=1.log"
+        root_log.write_text("root try 1")
+
+        self.elasticsearch_io.upload(root_log, ti)
+        assert not root_log.exists()
+        assert tmp_path.exists()
+
+        attempt_dir = tmp_path / "dag" / "run" / "task"
+        attempt_dir.mkdir(parents=True)
+        nested_log = attempt_dir / "attempt=1.log"
+        nested_log.write_text("nested try 1")
+
+        self.elasticsearch_io.upload(nested_log, ti)
+        assert not attempt_dir.exists()
+
+    @patch(
+        "airflow.providers.elasticsearch.log.es_task_handler.helpers.bulk",
+        autospec=True,
+        side_effect=[elasticsearch.ConnectionError("Elasticsearch is down"), (1, [])],
+    )
+    def test_upload_keeps_log_of_failed_upload_when_next_try_succeeds(self, mock_bulk, tmp_path):
+        """A log that never reached Elasticsearch has no other copy, so a later try must not delete it."""
+        attempt_dir = tmp_path / "dag" / "run" / "task"
+        attempt_dir.mkdir(parents=True)
+        attempt1 = attempt_dir / "attempt=1.log"
+        attempt2 = attempt_dir / "attempt=2.log"
+
+        attempt1.write_text("try 1")
+        self.elasticsearch_io.upload(attempt1, _MockTI(try_number=1))
+        attempt2.write_text("try 2")
+        self.elasticsearch_io.upload(attempt2, _MockTI(try_number=2))
+
+        assert mock_bulk.call_count == 2
+        assert attempt1.read_text() == "try 1"
+        assert not attempt2.exists()
+
     def test_read_returns_no_logs_when_ti_is_none(self):
         assert self.elasticsearch_io.read("executor_callbacks/dag/run/cb", None) == ([], [])
 

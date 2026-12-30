@@ -22,7 +22,6 @@ import inspect
 import json
 import logging
 import os
-import shutil
 import sys
 import time
 import warnings
@@ -817,7 +816,10 @@ class ElasticsearchRemoteLogIO(LoggingMixin):  # noqa: D101
             log_lines = self._parse_raw_log(local_loc.read_text(), log_id, ti_id_fields)
             success = self._write_to_es(log_lines)
             if success and self.delete_local_copy:
-                shutil.rmtree(os.path.dirname(local_loc))
+                local_loc.unlink(missing_ok=True)
+                if local_loc.parent != self.base_log_folder:
+                    with contextlib.suppress(OSError):
+                        local_loc.parent.rmdir()
 
     def _parse_raw_log(
         self, log: str, log_id: str, extra_fields: dict[str, str] | None = None
