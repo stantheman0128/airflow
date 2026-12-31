@@ -235,7 +235,9 @@ class DockerSwarmOperator(DockerOperator):
     def _service_status(self) -> str | None:
         if not self.service:
             raise RuntimeError("The 'service' should be initialized before!")
-        return self.cli.tasks(filters={"service": self.service["ID"]})[0]["Status"]["State"]
+        states = [task["Status"]["State"] for task in self.cli.tasks(filters={"service": self.service["ID"]})]
+        # The service is only complete when all of its replicas are.
+        return next((state for state in states if state != "complete"), states[0])
 
     def _has_service_terminated(self) -> bool:
         status = self._service_status()

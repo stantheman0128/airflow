@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import contextlib
+import itertools
 import logging
 import pickle
 import tarfile
@@ -562,11 +563,12 @@ class TestDockerSwarmOperator:
     @pytest.mark.parametrize(
         ("auto_remove", "expected_remove_call"), [("success", False), ("force", True), ("never", False)]
     )
-    @pytest.mark.parametrize("status", ["failed", "rejected"])
-    def test_retrieve_output_of_failed_service_raises_error(
-        self, docker_api_client_patcher, status, auto_remove, expected_remove_call
+    @pytest.mark.parametrize("states", [["failed"], ["rejected"], ["complete", "failed"]])
+    @pytest.mark.parametrize("retrieve_output", [True, False])
+    def test_failed_service_raises_error(
+        self, docker_api_client_patcher, retrieve_output, states, auto_remove, expected_remove_call
     ):
-        client_mock = self._client_with_finished_tasks([status])
+        client_mock = self._client_with_finished_tasks(states)
         docker_api_client_patcher.return_value = client_mock
 
         operator = DockerSwarmOperator(
@@ -574,7 +576,7 @@ class TestDockerSwarmOperator:
             auto_remove=auto_remove,
             task_id="unittest",
             enable_logging=False,
-            retrieve_output=True,
+            retrieve_output=retrieve_output,
             retrieve_output_path="/tmp/result.pkl",
         )
 
@@ -583,3 +585,21 @@ class TestDockerSwarmOperator:
 
         client_mock.get_archive.assert_not_called()
         assert client_mock.remove_service.called is expected_remove_call
+
+    def test_retrieve_output_waits_for_all_replicas(self, docker_api_client_patcher):
+        client_mock = self._client_with_finished_tasks(["complete", "complete"], ["first", "second"])
+        finished = client_mock.tasks.return_value
+        one_running = [finished[0], {**finished[1], "Status": {"State": "running"}}]
+        client_mock.tasks.side_effect = itertools.chain([one_running] * 10, itertools.repeat(finished))
+        docker_api_client_patcher.return_value = client_mock
+
+        operator = DockerSwarmOperator(
+            image="",
+            auto_remove="success",
+            task_id="unittest",
+            enable_logging=False,
+            retrieve_output=True,
+            retrieve_output_path="/tmp/result.pkl",
+        )
+
+        assert operator.execute(None) == ["first", "second"]
