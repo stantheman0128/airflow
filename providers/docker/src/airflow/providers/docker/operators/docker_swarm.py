@@ -152,7 +152,6 @@ class DockerSwarmOperator(DockerOperator):
         self.enable_logging = enable_logging
         self.service = None
         self.tasks: list[dict] = []
-        self.containers: list[dict] = []
         self.configs = configs
         self.secrets = secrets
         self.mode = mode
@@ -219,24 +218,19 @@ class DockerSwarmOperator(DockerOperator):
                 self.log.info("Service status before exiting: %s", self._service_status())
                 break
 
-        if self.service and self._service_status() == "complete":
-            self.tasks = self.cli.tasks(filters={"service": self.service["ID"]})
-            for task in self.tasks:
-                docker_service = self.cli.inspect_service(task["ServiceID"])
-                self.containers.append(docker_service)
-
-        if self.retrieve_output:
-            return self._attempt_to_retrieve_results()
-
         self.log.info("auto_remove: %s", str(self.auto_remove))
         if self.service and self._service_status() != "complete":
             if self.auto_remove == "force":
                 self.cli.remove_service(self.service["ID"])
             raise AirflowException(f"Service did not complete: {self.service!r}")
-        if self.auto_remove in ["success", "force"]:
-            if not self.service:
-                raise RuntimeError("The 'service' should be initialized before!")
-            self.cli.remove_service(self.service["ID"])
+        try:
+            if self.retrieve_output:
+                self.tasks = self.cli.tasks(filters={"service": self.service["ID"]})
+                return self._attempt_to_retrieve_results()
+        finally:
+            # The containers are removed with the service, so the output has to be read first.
+            if self.auto_remove in ["success", "force"]:
+                self.cli.remove_service(self.service["ID"])
 
     def _service_status(self) -> str | None:
         if not self.service:
@@ -289,18 +283,20 @@ class DockerSwarmOperator(DockerOperator):
         """
         Attempt to pull the result from the expected file for each containers.
 
-        This uses Docker's ``get_archive`` function. If the file is not yet
-        ready, *None* is returned.
+        This uses Docker's ``get_archive`` function. If the file is not there, or the
+        container ran on another node than the one the client is connected to, *None* is returned.
         """
         try:
             file_contents = []
-            for container in self.containers:
-                file_content = self._copy_from_docker(container["Id"], self.retrieve_output_path)
+            for task in self.tasks:
+                container_id = task["Status"]["ContainerStatus"]["ContainerID"]
+                file_content = self._copy_from_docker(container_id, self.retrieve_output_path)
                 file_contents.append(file_content)
             if len(file_contents) == 1:
                 return file_contents[0]
             return file_contents
-        except APIError:
+        except APIError as e:
+            self.log.warning("Could not retrieve %s from the service: %s", self.retrieve_output_path, e)
             return None
 
     @staticmethod

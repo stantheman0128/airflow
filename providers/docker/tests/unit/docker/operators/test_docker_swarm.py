@@ -19,12 +19,15 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import pickle
+import tarfile
+from io import BytesIO
 from unittest import mock
 
 import pytest
 from docker import APIClient, types
 from docker.constants import DEFAULT_TIMEOUT_SECONDS
-from docker.errors import APIError
+from docker.errors import APIError, NotFound
 
 from airflow.providers.common.compat.sdk import AirflowException
 from airflow.providers.docker.operators.docker_swarm import DockerSwarmOperator
@@ -126,7 +129,7 @@ class TestDockerSwarmOperator:
         assert csargs == (mock_obj,)
         assert cskwargs["labels"] == {"name": "airflow__adhoc_airflow__unittest"}
         assert cskwargs["mode"] == types.ServiceMode(mode="replicated", replicas=3)
-        assert client_mock.tasks.call_count == 8
+        assert client_mock.tasks.call_count == 6
         client_mock.remove_service.assert_called_once_with("some_id")
 
     @mock.patch("airflow.providers.docker.operators.docker_swarm.types", autospec=True)
@@ -488,3 +491,95 @@ class TestDockerSwarmOperator:
 
         _, cskwargs = client_mock.create_service.call_args_list[0]
         assert cskwargs["name"].startswith(expected_prefix)
+
+    @staticmethod
+    def _client_with_finished_tasks(states, results=()):
+        """Client whose service has one task per state; container ``container_<i>`` holds ``results[i]``."""
+
+        def get_archive(container_id, path):
+            result = results[int(container_id.removeprefix("container_"))]
+            if isinstance(result, Exception):
+                raise result
+            content = pickle.dumps(result)
+            archive = BytesIO()
+            with tarfile.open(fileobj=archive, mode="w") as tar:
+                info = tarfile.TarInfo("result.pkl")
+                info.size = len(content)
+                tar.addfile(info, BytesIO(content))
+            return [archive.getvalue()], {"name": "result.pkl", "size": len(content)}
+
+        client_mock = mock.Mock(spec=APIClient)
+        client_mock.create_service.return_value = {"ID": "some_id"}
+        client_mock.inspect_service.return_value = {"ID": "some_id", "Spec": {}}
+        client_mock.get_archive.side_effect = get_archive
+        client_mock.tasks.return_value = [
+            {
+                "ID": f"task_{i}",
+                "ServiceID": "some_id",
+                "Status": {"State": state, "ContainerStatus": {"ContainerID": f"container_{i}"}},
+            }
+            for i, state in enumerate(states)
+        ]
+        return client_mock
+
+    @pytest.mark.parametrize(
+        ("auto_remove", "expected_remove_call"), [("success", True), ("force", True), ("never", False)]
+    )
+    @pytest.mark.parametrize(
+        ("results", "expected"),
+        [
+            pytest.param([{"answer": 42}], {"answer": 42}, id="one-replica"),
+            pytest.param(["first", "second"], ["first", "second"], id="two-replicas"),
+            pytest.param([NotFound("no such file")], None, id="file-not-found"),
+        ],
+    )
+    def test_retrieve_output(
+        self, docker_api_client_patcher, results, expected, auto_remove, expected_remove_call
+    ):
+        client_mock = self._client_with_finished_tasks(["complete"] * len(results), results)
+        docker_api_client_patcher.return_value = client_mock
+
+        operator = DockerSwarmOperator(
+            image="",
+            auto_remove=auto_remove,
+            task_id="unittest",
+            enable_logging=False,
+            retrieve_output=True,
+            retrieve_output_path="/tmp/result.pkl",
+        )
+
+        assert operator.execute(None) == expected
+        # The containers are gone once the service is removed, so that has to come last.
+        expected_calls = [
+            mock.call.get_archive(f"container_{i}", "/tmp/result.pkl") for i in range(len(results))
+        ]
+        if expected_remove_call:
+            expected_calls.append(mock.call.remove_service("some_id"))
+        assert [
+            call for call in client_mock.mock_calls if call[0] in ("get_archive", "remove_service")
+        ] == expected_calls
+
+    @pytest.mark.parametrize(
+        ("auto_remove", "expected_remove_call"), [("success", False), ("force", True), ("never", False)]
+    )
+    @pytest.mark.parametrize("status", ["failed", "rejected"])
+    def test_retrieve_output_of_failed_service_raises_error(
+        self, docker_api_client_patcher, status, auto_remove, expected_remove_call
+    ):
+        client_mock = self._client_with_finished_tasks([status])
+        docker_api_client_patcher.return_value = client_mock
+
+        operator = DockerSwarmOperator(
+            image="",
+            auto_remove=auto_remove,
+            task_id="unittest",
+            enable_logging=False,
+            retrieve_output=True,
+            retrieve_output_path="/tmp/result.pkl",
+        )
+
+        with pytest.raises(AirflowException, match="Service did not complete"):
+            operator.execute(None)
+
+        client_mock.get_archive.assert_not_called()
+        assert client_mock.remove_service.called is expected_remove_call
