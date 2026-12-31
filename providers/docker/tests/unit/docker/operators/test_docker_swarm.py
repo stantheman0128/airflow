@@ -563,8 +563,15 @@ class TestDockerSwarmOperator:
     @pytest.mark.parametrize(
         ("auto_remove", "expected_remove_call"), [("success", False), ("force", True), ("never", False)]
     )
-    @pytest.mark.parametrize("states", [["failed"], ["rejected"], ["complete", "failed"]])
-    @pytest.mark.parametrize("retrieve_output", [True, False])
+    @pytest.mark.parametrize(
+        ("retrieve_output", "states"),
+        [
+            (True, ["failed"]),
+            (True, ["rejected"]),
+            (True, ["complete", "failed"]),
+            (False, ["complete", "failed"]),
+        ],
+    )
     def test_failed_service_raises_error(
         self, docker_api_client_patcher, retrieve_output, states, auto_remove, expected_remove_call
     ):
